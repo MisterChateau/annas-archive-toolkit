@@ -40,17 +40,24 @@ def resolve(host):
         return None
 
 
-def pick_mirror():
+def pick_mirror(exclude=()):
     for host in MIRRORS:
+        if host in exclude:
+            continue
         ip = resolve(host)
         if not ip:
             continue
-        code = subprocess.run(
-            ["curl", "-s", "-o", "/dev/null", "-m", "12", "--resolve", f"{host}:443:{ip}",
-             "-A", UA, f"https://{host}/"], capture_output=True, text=True).stdout
-        if code is not None:
+        r = subprocess.run(
+            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "12",
+             "--resolve", f"{host}:443:{ip}", "-A", UA, f"https://{host}/"],
+            capture_output=True, text=True)
+        if r.stdout.strip() == "200":
             return host, ip
     return None, None
+
+
+def pick_mirror_for(exclude=()):
+    return pick_mirror(exclude)
 
 
 def curl(url, host, ip, timeout=40):

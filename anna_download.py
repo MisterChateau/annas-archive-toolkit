@@ -1,79 +1,39 @@
 #!/usr/bin/env python3
-"""Téléchargement de livres depuis Anna's Archive via l'API membre (fast_download).
+"""Téléchargement de fichiers depuis les miroirs LibGen (sans Anna's Archive).
 
-La clé membre contourne DDoS-Guard : c'est le chemin fiable quand le site est
-inaccessible depuis un navigateur automatisé.
+Depuis la fermeture d'Anna's Archive (déc. 2026), l'API membre fast_download
+est hors service. Ce script passe par les miroirs LibGen (libgen.li / .bz /
+.gl / .la) : page `ads.php?md5=…` → lien temporaire `get.php` → CDN.
 
-La clé se configure par ordre de priorité :
-  1. variable d'environnement ANNAS_ARCHIVE_KEY
-  2. ~/.config/annas-toolkit/annas_key.txt
-  3. ./.annas_key (dans le dossier courant)
+La résolution DNS passe par DoH (Cloudflare) et l'IP est forcée avec
+`curl --resolve` (les FAI bloquent souvent libgen.is/.rs).
 
 Usage :
   anna_download.py <md5|url> [--output DIR] [--drive FOLDER_ID] [--account EMAIL]
 
 Exemples :
   anna_download.py f3d7b9c54d3b521e7de2afd13e62baed
-  anna_download.py https://annas-archive.gl/md5/f3d7b9c5... -o ~/livres
+  anna_download.py -o ~/livres f3d7b9c54d3b521e7de2afd13e62baed
+  anna_download.py https://annas-archive.gl/md5/f3d7b9c5…
   anna_download.py <md5> --drive 1AbC... --account moi@gmail.com
 """
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
-import urllib.error
+import sys
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
-MIRRORS = ["annas-archive.gl", "annas-archive.li", "annas-archive.in", "annas-archive.pm"]
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-KEY_PATHS = [
-    Path.home() / ".config" / "annas-toolkit" / "annas_key.txt",
-    Path(".annas_key"),
-]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from anna_search import MIRRORS, UA, pick_mirror_for, curl  # noqa: E402
+
 MAX_NAME_BYTES = 200  # ext4 : 255 octets max par nom de fichier
 
 
-def get_key():
-    key = os.environ.get("ANNAS_ARCHIVE_KEY", "").strip()
-    if key:
-        return key
-    for p in KEY_PATHS:
-        if p.exists():
-            k = p.read_text().strip()
-            if k:
-                return k
-    print("❌ Clé absente. Fais : export ANNAS_ARCHIVE_KEY=... "
-          "ou écris-la dans ~/.config/annas-toolkit/annas_key.txt")
-    return None
-
-
-def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except Exception as e:
-        print(f"⚠️  Réseau : {e}")
-        return None, b""
-
-
-def get_base_url():
-    for d in MIRRORS:
-        code, _ = fetch(f"https://{d}/", timeout=8)
-        if code == 200:
-            return f"https://{d}"
-    return f"https://{MIRRORS[0]}"
-
-
 def safe_filename(name):
-    name = re.sub(r'[<>:"/\\|?*]', "_", name)
+    name = re.sub(r'[<>:"/\\|?*\r\n]', "_", name).strip()
     if len(name.encode("utf-8")) <= MAX_NAME_BYTES:
         return name
     stem, dot, ext = name.rpartition(".")
@@ -84,69 +44,76 @@ def safe_filename(name):
     return stem.encode("utf-8")[-keep:].decode("utf-8", "ignore").lstrip(" _-") + tail
 
 
-def download_book(md5, output_dir=None, path_index=0, domain_index=0):
-    """Télécharge via l'API fast_download, avec repli automatique sur les domaines CDN."""
-    key = get_key()
-    if not key:
+def filename_from_headers(headers):
+    """Content-Disposition: attachment; filename="..."; charset=UTF-8"""
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', headers, re.I)
+    if not m:
+        return None
+    return urllib.parse.unquote(m.group(1))
+
+
+def download_via_libgen(md5, out_dir, host, ip):
+    """ads.php -> get.php -> CDN. Retourne le chemin final ou None."""
+    page = curl(f"https://{host}/ads.php?md5={md5}", host, ip)
+    link = re.search(r'href="(get\.php\?[^"]+)"', page)
+    if not link:
+        print(f"   ⚠️  {host} : pas de lien get.php (fichier absent du miroir ?)")
+        return None
+    url = f"https://{host}/{link.group(1)}"
+
+    tmp = out_dir / f".{md5}.part"
+    headers_file = out_dir / f".{md5}.headers"
+    print(f"📥 {host} → CDN…")
+    r = subprocess.run(
+        ["curl", "-sSL", "-m", "600", "--resolve", f"{host}:443:{ip}", "-A", UA,
+         "-D", str(headers_file), "-o", str(tmp), url],
+        capture_output=True, text=True)
+    headers = headers_file.read_text(errors="replace") if headers_file.exists() else ""
+    headers_file.unlink(missing_ok=True)
+    if r.returncode != 0:
+        print(f"   ⚠️  curl : {r.stderr.strip()[-200:]}")
+        tmp.unlink(missing_ok=True)
+        return None
+    if not tmp.exists() or tmp.stat().st_size == 0:
+        print(f"   ⚠️  fichier vide")
+        tmp.unlink(missing_ok=True)
         return None
 
-    base = get_base_url()
-    domains = [domain_index] if domain_index else [0, 1, 2, 3]
+    ctype = ""
+    # -L peut produire plusieurs blocs d'en-têtes (307 puis 200) : on garde le dernier
+    blocks = re.split(r"\r?\n\r?\n", headers)
+    last = next((b for b in reversed(blocks) if b.strip().upper().startswith("HTTP/")), headers)
+    m = re.search(r"^content-type:\s*(.+)$", last, re.I | re.M)
+    if m:
+        ctype = m.group(1).strip().lower()
+    if "text/html" in ctype:
+        print("   ⚠️  le serveur a renvoyé une page HTML (lien expiré / quota)")
+        tmp.unlink(missing_ok=True)
+        return None
 
-    for di in domains:
-        params = {"md5": md5, "key": key, "path_index": path_index, "domain_index": di}
-        url = f"{base}/dyn/api/fast_download.json?{urllib.parse.urlencode(params)}"
-        print(f"📡 API fast_download (domaine {di})…")
-        code, body = fetch(url)
-        if code != 200:
-            print(f"   ⚠️  API HTTP {code}" + (" (quota journalier épuisé ?)" if code == 429 else ""))
-            continue
-        try:
-            data = json.loads(body.decode("utf-8", "replace"))
-        except Exception:
-            print(f"   ❌ Réponse non-JSON : {body[:120]}")
-            continue
-        if data.get("error"):
-            print(f"   ❌ API : {data['error']}")
-            continue
+    name = filename_from_headers(last)
+    if not name:
+        name = f"{md5}.{ 'epub' if 'epub' in ctype else 'pdf' }"
+    out = out_dir / safe_filename(name)
+    tmp.replace(out)
+    print(f"✅ {out.stat().st_size / 1024 / 1024:.1f} MB → {out}")
+    return str(out)
 
-        dl_url = data.get("download_url")
-        if not dl_url:
-            print("   ❌ Pas d'URL de téléchargement")
-            continue
 
-        left = data.get("account_fast_download_info", {}).get("downloads_left", "?")
-        print(f"📊 Téléchargements restants aujourd'hui : {left}")
-
-        filename = safe_filename(urllib.parse.unquote(dl_url.split("/")[-1].split("?")[0]))
-        out_dir = Path(output_dir) if output_dir else Path.cwd()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / filename
-
-        print(f"📥 Téléchargement (domaine {di})…")
-        try:
-            req = urllib.request.Request(dl_url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=120) as r:
-                if r.status != 200:
-                    print(f"   ⚠️  HTTP {r.status}")
-                    continue
-                out_path.write_bytes(r.read())
-        except Exception as e:
-            print(f"   ⚠️  Erreur : {e}")
-            if out_path.exists():
-                out_path.unlink()
-            continue
-
-        if not out_path.exists() or out_path.stat().st_size == 0:
-            print("   ⚠️  Fichier vide")
-            continue
-
-        size = out_path.stat().st_size
-        print(f"✅ {size / 1024 / 1024:.1f} MB → {out_path}")
-        return str(out_path)
-
-    print("❌ Échec : aucun domaine CDN n'a fourni le fichier "
-          "(fichier retiré, ou quota épuisé).")
+def download_book(md5, output_dir=None):
+    out_dir = Path(output_dir) if output_dir else Path.cwd()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tried = set()
+    for _ in range(len(MIRRORS)):
+        host, ip = pick_mirror_for(tried)
+        tried.add(host)
+        if not host:
+            break
+        print(f"📡 Miroir {host} ({ip})…")
+        path = download_via_libgen(md5, out_dir, host, ip)
+        if path:
+            return path
+    print("❌ Échec sur tous les miroirs (fichier retiré, miroir bloqué, ou md5 inconnu).")
     return None
 
 
@@ -173,13 +140,11 @@ def upload_drive(filepath, folder_id, account=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Télécharger un livre (Anna's Archive, API membre)")
+    ap = argparse.ArgumentParser(description="Télécharger un fichier (miroirs LibGen)")
     ap.add_argument("md5", help="md5 ou URL /md5/…")
     ap.add_argument("-o", "--output", help="Dossier de sortie")
     ap.add_argument("--drive", metavar="FOLDER_ID", help="Uploader vers ce dossier Google Drive")
     ap.add_argument("--account", help="Compte Google (pour gog)")
-    ap.add_argument("--path-index", type=int, default=0)
-    ap.add_argument("--domain-index", type=int, default=0)
     a = ap.parse_args()
 
     md5 = a.md5
@@ -187,8 +152,10 @@ def main():
     if m:
         md5 = m.group(1)
         print(f"📌 md5 extrait : {md5}")
+    if not re.fullmatch(r"[a-f0-9]{32}", md5):
+        sys.exit(f"❌ md5 invalide : {md5}")
 
-    path = download_book(md5, a.output, a.path_index, a.domain_index)
+    path = download_book(md5, a.output)
     if path and a.drive:
         upload_drive(path, a.drive, a.account)
     elif path:

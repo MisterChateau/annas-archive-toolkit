@@ -1,28 +1,30 @@
 # annas-archive-toolkit
 
 Deux petits scripts pour **chercher** et **télécharger** des livres depuis
-Anna's Archive / Library Genesis — sans navigateur, sans captcha, et en
-contournant les blocages habituels (DDoS-Guard, DNS filtré par le FAI).
+Library Genesis — sans navigateur, sans captcha, et en contournant les blocages
+habituels (DNS filtré par le FAI, machines à sous/redirecteurs).
 
 - `anna_search.py` — cherche par auteur ou titre et renvoie les `md5`
-- `anna_download.py` — télécharge un `md5` via l'API membre (et peut pousser vers Google Drive)
+- `anna_download.py` — télécharge un `md5` depuis les miroirs LibGen (et peut pousser vers Google Drive)
+
+> ⚠️ **Changement de contexte (déc. 2026)** : Anna's Archive a fermé après une
+> action coercitive (« locked out of our servers »). L'API membre
+> `fast_download.json` n'existe plus. Les scripts passent désormais **uniquement
+> par LibGen** : le `md5` LibGen est identique à l'ancien `md5` Anna's Archive.
 
 100 % bibliothèque standard Python (3.8+), aucune dépendance à installer.
-`curl` est utilisé en interne par la recherche.
+`curl` est utilisé en interne.
 
 ---
 
-## Pourquoi deux scripts ?
-
-Chercher et télécharger sont deux problèmes différents :
+## Comment ça marche
 
 | Problème | Solution |
 |---|---|
-| Le site Anna's Archive est protégé par DDoS-Guard (403 / « checking your browser ») | l'API **membre** `dyn/api/fast_download.json` passe sans challenge |
 | Les domaines `libgen.is` / `libgen.rs` ne résolvent plus (blocage FAI) | miroirs **libgen.li** (`.bz`, `.gl`, `.la`), résolus via **DNS-over-HTTPS** puis `curl --resolve` |
-| La recherche HTML d'Anna's Archive est bloquée elle aussi | la recherche passe par **LibGen** — et le `md5` LibGen est **identique** au `md5` Anna's Archive |
+| Téléchargement direct bloqué / liens changeants | page `ads.php?md5=…` → lien temporaire `get.php?md5=…&key=…` → redirection vers un CDN (Cloudflare) |
 
-D'où le flux : `anna_search.py` (LibGen) → `md5` → `anna_download.py` (API Anna's Archive).
+Flux : `anna_search.py` (LibGen) → `md5` → `anna_download.py` (LibGen `ads.php` → CDN).
 
 ---
 
@@ -32,36 +34,6 @@ D'où le flux : `anna_search.py` (LibGen) → `md5` → `anna_download.py` (API 
 git clone https://github.com/<toi>/annas-archive-toolkit.git
 cd annas-archive-toolkit
 chmod +x anna_search.py anna_download.py
-```
-
-### Clé membre Anna's Archive
-
-L'API de téléchargement exige une clé de membre — c'est un **abonnement
-mensuel** (pas un paiement unique). Paliers officiels :
-
-| Palier | Prix | Fast downloads |
-|---|---|---|
-| Brilliant Bookworm | 3–7 $/mois | 25 / jour |
-| Lucky Librarian | 4–10 $/mois | 50 / jour |
-| paliers supérieurs | — | davantage |
-
-Le prix exact dépend du pouvoir d'achat du pays. Les paliers se cumulent.
-La clé se trouve sur la page *Donate* du site officiel (`annas-archive.org`,
-miroirs `.gl` / `.li` / `.se`).
-
-⚠️ Méfie-toi des domaines qui vendent une « lifetime premium membership »
-(`annas-archive.sh` et compagnie) : ce ne sont pas les sites officiels.
-
-Deux façons de fournir la clé :
-
-```bash
-# variable d'environnement
-export ANNAS_ARCHIVE_KEY='ta_cle'
-
-# ou fichier protégé (recommandé)
-mkdir -p ~/.config/annas-toolkit
-echo 'ta_cle' > ~/.config/annas-toolkit/annas_key.txt
-chmod 600 ~/.config/annas-toolkit/annas_key.txt
 ```
 
 ---
@@ -91,9 +63,8 @@ chmod 600 ~/.config/annas-toolkit/annas_key.txt
 Sortie typique :
 
 ```
-# 23 fichiers sur libgen.bz pour 'Kergoat'
-2015 pdf   c96930f4a9a002e1466def886bc8323b Consubstantialité vs intersectionnalité? | Galerand, Elsa;Kergoat, Danièle
-2010 pdf   baf66cbdceea9a663a65ffb93eae5b9c Le rapport social de sexe… | Kergoat, Danièle
+# 127 fichiers sur libgen.bz pour 'Chapoutot'
+2007 pdf   5d69e685339ae33248f3e2bcb335c046 L'archéologie nazie | Johann Chapoutot
 ```
 
 Options : `--author-match REGEX`, `--filter REGEX`, `--ext epub,pdf`, `--limit N`, `--json`.
@@ -107,7 +78,7 @@ Options : `--author-match REGEX`, `--filter REGEX`, `--ext epub,pdf`, `--limit N
 ./anna_download.py c96930f4a9a002e1466def886bc8323b
 
 # dans un dossier précis
-./anna_download.py c96930f4… -o ~/livres
+./anna_download.py -o ~/livres c96930f4a9a002e1466def886bc8323b
 
 # on peut coller une URL complète, le md5 est extrait
 ./anna_download.py https://annas-archive.gl/md5/c96930f4…
@@ -116,9 +87,9 @@ Options : `--author-match REGEX`, `--filter REGEX`, `--ext epub,pdf`, `--limit N
 ./anna_download.py c96930f4… --drive <FOLDER_ID> --account moi@gmail.com
 ```
 
-Le script essaie automatiquement les 4 domaines CDN en cas d'échec, nettoie les
-fichiers partiels, et tronque les noms de fichiers trop longs (limite ext4 :
-255 octets — un nom Anna's Archive peut facilement la dépasser).
+Le script parcourt les miroirs (`libgen.bz` → `.gl` → `.la`) jusqu'à en trouver
+un joignable et qui possède le fichier ; le nom de fichier vient de l'en-tête
+`Content-Disposition` (nettoyé/tronqué pour ext4).
 
 ### Tout télécharger d'un auteur
 
@@ -132,12 +103,11 @@ fichiers partiels, et tronque les noms de fichiers trop longs (limite ext4 :
 
 ## Limites connues
 
-- **Quota** : 25 téléchargements/jour avec le palier d'entrée (~3-7 $/mois).
-  Abonnement **mensuel**, pas à vie. `HTTP 429` sur tous les domaines = quota épuisé.
+- **Plus de quota Anna's Archive** : l'API membre est morte (en pratique, plus besoin de clé ni d'abonnement).
 - **Couverture** : on ne trouve que ce qui est indexé par LibGen. Un livre très
   récent, un auto-édition ou un texte jamais scanné restera introuvable.
 - **Fichiers fantômes** : certains `md5` existent en base mais le fichier a été
-  retiré des CDN → `aucun domaine CDN n'a pu fournir le fichier`.
+  retiré des miroirs → échec sur tous les domaines.
 - **Pas de pagination** sur les miroirs : la recherche renvoie d'un coup tous les
   identifiants de fichiers correspondants (parfois plusieurs centaines).
 - **Langue** : LibGen n'expose pas la langue dans son JSON d'édition — filtrez
@@ -149,11 +119,10 @@ fichiers partiels, et tronque les noms de fichiers trop longs (limite ext4 :
 
 | Symptôme | Cause / solution |
 |---|---|
-| `HTTP 403` sur annas-archive | DDoS-Guard : normal, ne pas scraper — utiliser `anna_download.py` |
 | Aucun miroir LibGen joignable | le FAI bloque aussi le DoH ; changer de réseau ou passer par un VPN |
-| `HTTP 429` partout | quota journalier épuisé |
-| `File name too long` | corrigé : le nom est tronqué à 200 octets |
-| `API : invalid key` | clé absente ou erronée |
+| « le serveur a renvoyé une page HTML » | lien `get.php` expiré ou miroir en carafe → le script essaie le suivant |
+| `md5 invalide` | vérifiez qu'il fait bien 32 caractères hexadécimaux |
+| Nom de fichier trop long | corrigé : le nom est tronqué à 200 octets |
 
 ---
 
